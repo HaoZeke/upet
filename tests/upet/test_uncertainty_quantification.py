@@ -42,6 +42,110 @@ def test_uncertainty_quantification(model_name):
             assert np.allclose(energy_ensemble, energy_ensemble_2, atol=1e-6)
 
 
+@pytest.mark.parametrize("model_name", UPET_AVAILABLE_MODELS)
+def test_forces_uncertainty_quantification(model_name):
+    if "-xl" in model_name or "-l" in model_name:
+        pytest.skip("Skipping XL models and L models due to large size.")
+    model, size = model_name.rsplit("-", 1)
+    all_model_versions = get_versions_for_model(model, size)
+
+    atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
+
+    for version in all_model_versions:
+        calc = UPETCalculator(
+            model=model_name,
+            version=version,
+        )
+        if f"{model_name}-v{version}" not in UPET_UQ_SUPPORTED_MODELS:
+            msg = "Forces/stress uncertainty and ensemble are not available "
+            with pytest.raises(NotImplementedError, match=msg):
+                calc.get_forces_uncertainty(atoms)
+        else:
+            forces_ensemble = calc.get_forces_ensemble(atoms)
+            forces_uncertainty = calc.get_forces_uncertainty(atoms)
+
+            atoms.calc = calc
+            forces = atoms.get_forces()
+
+            n_atoms = len(atoms)
+            assert forces_ensemble.ndim == 3
+            assert forces_ensemble.shape[:2] == (n_atoms, 3)
+            assert forces_uncertainty.shape == (n_atoms, 3)
+
+            # ensemble mean should match the conservative forces
+            assert np.allclose(np.mean(forces_ensemble, axis=2), forces, atol=1e-4)
+            # uncertainty should match the std of the ensemble
+            assert np.allclose(
+                forces_uncertainty, np.std(forces_ensemble, axis=2), atol=1e-6
+            )
+
+            # getting ensemble without an `atoms` parameter
+            forces_ensemble_2 = calc.get_forces_ensemble()
+            assert np.allclose(forces_ensemble, forces_ensemble_2, atol=1e-6)
+
+
+@pytest.mark.parametrize("model_name", UPET_AVAILABLE_MODELS)
+def test_stress_uncertainty_quantification(model_name):
+    if "-xl" in model_name or "-l" in model_name:
+        pytest.skip("Skipping XL models and L models due to large size.")
+    model, size = model_name.rsplit("-", 1)
+    all_model_versions = get_versions_for_model(model, size)
+
+    atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
+
+    for version in all_model_versions:
+        calc = UPETCalculator(
+            model=model_name,
+            version=version,
+        )
+        if f"{model_name}-v{version}" not in UPET_UQ_SUPPORTED_MODELS:
+            msg = "Forces/stress uncertainty and ensemble are not available "
+            with pytest.raises(NotImplementedError, match=msg):
+                calc.get_stress_uncertainty(atoms)
+        else:
+            stress_ensemble = calc.get_stress_ensemble(atoms)
+            stress_uncertainty = calc.get_stress_uncertainty(atoms)
+
+            atoms.calc = calc
+            stress = atoms.get_stress()
+
+            assert stress_ensemble.ndim == 2
+            assert stress_ensemble.shape[0] == 6
+            assert stress_uncertainty.shape == (6,)
+
+            # ensemble mean should match the conservative stress
+            assert np.allclose(np.mean(stress_ensemble, axis=1), stress, atol=1e-4)
+            # uncertainty should match the std of the ensemble
+            assert np.allclose(
+                stress_uncertainty, np.std(stress_ensemble, axis=1), atol=1e-6
+            )
+
+            # getting ensemble without an `atoms` parameter
+            stress_ensemble_2 = calc.get_stress_ensemble()
+            assert np.allclose(stress_ensemble, stress_ensemble_2, atol=1e-6)
+
+            # non-Voigt (full 3x3) stress ensemble
+            stress_ensemble_3x3 = calc.get_stress_ensemble(atoms, voigt=False)
+            assert stress_ensemble_3x3.shape == (3, 3, stress_ensemble.shape[1])
+            stress_uncertainty_3x3 = calc.get_stress_uncertainty(atoms, voigt=False)
+            assert stress_uncertainty_3x3.shape == (3, 3)
+
+
+def test_forces_stress_independent():
+    """Test that forces and stress ensembles can be computed independently."""
+    atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
+    calc = UPETCalculator(model="pet-mad-s", version="1.5.0")
+
+    # Each should work independently without computing the other
+    forces_ensemble = calc.get_forces_ensemble(atoms)
+    assert forces_ensemble.ndim == 3
+    assert forces_ensemble.shape[:2] == (len(atoms), 3)
+
+    stress_ensemble = calc.get_stress_ensemble(atoms)
+    assert stress_ensemble.ndim == 2
+    assert stress_ensemble.shape[0] == 6
+
+
 def test_error_model_not_evaluated():
     atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
     calc = UPETCalculator(
@@ -55,3 +159,7 @@ def test_error_model_not_evaluated():
         calc.get_energy_uncertainty()
     with pytest.raises(ValueError, match=message):
         calc.get_energy_ensemble()
+    with pytest.raises(ValueError, match=message):
+        calc.get_forces_ensemble()
+    with pytest.raises(ValueError, match=message):
+        calc.get_stress_ensemble()

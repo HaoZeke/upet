@@ -2,11 +2,23 @@ import warnings
 from typing import Dict, List, Optional, Tuple, Union
 
 import ase.calculators.calculator
+import metatensor.torch as mts
 import numpy as np
 import torch
 from ase import Atoms
-from metatomic.torch import ModelOutput
-from metatomic.torch.ase_calculator import MetatomicCalculator, SymmetrizedCalculator
+from metatomic.torch import (
+    ModelEvaluationOptions,
+    ModelOutput,
+    System,
+    register_autograd_neighbors,
+)
+from metatomic.torch.ase_calculator import (
+    MetatomicCalculator,
+    SymmetrizedCalculator,
+    _ase_to_torch_data,
+    _compute_requested_neighbors,
+    _full_3x3_to_voigt_6_stress,
+)
 from packaging.version import Version
 
 from ._models import (
@@ -282,6 +294,226 @@ class UPETCalculator(ase.calculators.calculator.Calculator):
         """
         key = self.calculator._energy_uq_key.replace("_uncertainty", "_ensemble")
         return self._run_uq(atoms=atoms, per_atom=per_atom, key=key)
+
+    def _run_forces_stress_uq(
+        self,
+        atoms: Optional[Atoms] = None,
+        compute_forces: bool = True,
+        compute_stress: bool = True,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """
+        Compute force and/or stress ensembles via Jacobian of the energy ensemble.
+
+        Returns a tuple (forces_ensemble, stress_ensemble) where each is None if not
+        requested. Forces ensemble has shape [n_atoms, 3, n_ensemble], stress ensemble
+        has shape [3, 3, n_ensemble].
+        """
+        if not self.calculator._calculate_uncertainty:
+            raise NotImplementedError(
+                "Forces/stress uncertainty and ensemble are not available for the "
+                "selected model. For uncertainty estimates, please use one of the "
+                f"following models: {UPET_UQ_SUPPORTED_MODELS}"
+            )
+
+        if not compute_forces and not compute_stress:
+            raise ValueError(
+                "At least one of compute_forces or compute_stress must be True."
+            )
+
+        if atoms is None:
+            if self.atoms is None:
+                raise ValueError(
+                    "No `atoms` provided and no previously calculated atoms found."
+                )
+            else:
+                atoms = self.atoms
+
+        calc = self.calculator
+        # Unwrap SymmetrizedCalculator if present
+        if isinstance(calc, SymmetrizedCalculator):
+            calc = calc._calculator
+
+        model = calc._model
+        device = calc._device
+        dtype = calc._dtype
+        ensemble_key = calc._energy_uq_key.replace("_uncertainty", "_ensemble")
+
+        # Prepare system data
+        types, positions, cell, pbc = _ase_to_torch_data(
+            atoms=atoms, dtype=dtype, device=device
+        )
+
+        # Build system and compute neighbor lists (without autograd)
+        system = System(types, positions, cell, pbc)
+        [system] = _compute_requested_neighbors(
+            systems=[system],
+            requested_options=model.requested_neighbor_lists(),
+            check_consistency=False,
+        )
+
+        # Set up evaluation options
+        outputs_request = {
+            ensemble_key: ModelOutput(quantity="energy", unit="eV", per_atom=False)
+        }
+        eval_options = ModelEvaluationOptions(
+            length_unit="angstrom",
+            outputs=outputs_request,
+            selected_atoms=None,
+        )
+
+        # Same workflow as in i-Pi
+        def _compute_ensemble(*positions_and_strain):
+            if compute_forces and compute_stress:
+                pos, s = positions_and_strain
+            elif compute_forces:
+                (pos,) = positions_and_strain
+                s = None
+            else:
+                (s,) = positions_and_strain
+                pos = None
+
+            # Apply strain to positions and cell if computing stress
+            if s is not None:
+                new_pos = (pos if pos is not None else positions) @ s
+                new_cell = cell @ s
+            else:
+                new_pos = pos
+                new_cell = cell
+
+            new_system = System(types, new_pos, new_cell, pbc)
+            for nl_options in system.known_neighbor_lists():
+                neighbors = mts.detach_block(system.get_neighbor_list(nl_options))
+                register_autograd_neighbors(new_system, neighbors)
+                new_system.add_neighbor_list(nl_options, neighbors)
+
+            result = model(
+                [new_system],
+                eval_options,
+                check_consistency=False,
+            )
+            # shape: [1, n_ensemble] -> [n_ensemble]
+            return result[ensemble_key].block().values.squeeze(0)
+
+        # Build inputs tuple for jacobian
+        inputs = []
+        if compute_forces:
+            inputs.append(positions)
+        strain = torch.eye(3, device=device, dtype=dtype)
+        if compute_stress:
+            inputs.append(strain)
+
+        jacobians = torch.autograd.functional.jacobian(
+            _compute_ensemble,
+            tuple(inputs),
+            vectorize=False,
+        )
+
+        # jacobian returns a single tensor for 1 input, tuple for multiple
+        if not isinstance(jacobians, tuple):
+            jacobians = (jacobians,)
+
+        forces_ensemble = None
+        stress_ensemble = None
+        idx = 0
+
+        if compute_forces:
+            # jacobian shape: [n_ensemble, n_atoms, 3]
+            forces_ensemble = -jacobians[idx].detach().cpu().double().numpy()
+            forces_ensemble = forces_ensemble.transpose(
+                1, 2, 0
+            )  # [n_atoms, 3, n_ensemble]
+            idx += 1
+
+        if compute_stress:
+            # jacobian shape: [n_ensemble, 3, 3]
+            stress_jac = jacobians[idx].detach().cpu().double().numpy()
+            volume = atoms.cell.volume
+            # [3, 3, n_ensemble]
+            stress_ensemble = stress_jac.transpose(1, 2, 0) / volume
+
+        return forces_ensemble, stress_ensemble
+
+    def get_forces_ensemble(self, atoms: Optional[Atoms] = None) -> np.ndarray:
+        """
+        Get the ensemble of forces for a given :py:class:`ase.Atoms` object.
+
+        Forces are computed as the negative gradient of the energy ensemble with
+        respect to atomic positions (conservative forces).
+
+        :param atoms: ASE atoms object. If ``None``, the last calculated atoms will be
+            used.
+        :return: Forces ensemble as numpy.ndarray with shape [n_atoms, 3, n_ensemble],
+            in eV/Angstrom.
+        """
+        forces_ensemble, _ = self._run_forces_stress_uq(
+            atoms=atoms, compute_forces=True, compute_stress=False
+        )
+        return forces_ensemble
+
+    def get_forces_uncertainty(self, atoms: Optional[Atoms] = None) -> np.ndarray:
+        """
+        Get the forces uncertainty for a given :py:class:`ase.Atoms` object.
+
+        Uncertainty is computed as the standard deviation of the forces ensemble
+        (conservative forces derived from the energy ensemble).
+
+        :param atoms: ASE atoms object. If ``None``, the last calculated atoms will be
+            used.
+        :return: Forces uncertainty as numpy.ndarray with shape [n_atoms, 3],
+            in eV/Angstrom.
+        """
+        forces_ensemble = self.get_forces_ensemble(atoms=atoms)
+        return np.std(forces_ensemble, axis=2)
+
+    def get_stress_ensemble(
+        self, atoms: Optional[Atoms] = None, voigt: bool = True
+    ) -> np.ndarray:
+        """
+        Get the ensemble of stresses for a given :py:class:`ase.Atoms` object.
+
+        Stresses are computed as the derivative of the energy ensemble with
+        respect to strain (conservative stresses).
+
+        :param atoms: ASE atoms object. If ``None``, the last calculated atoms will be
+            used.
+        :param voigt: If ``True`` (default), return stresses in Voigt notation with
+            shape [6, n_ensemble] (xx, yy, zz, yz, xz, xy). If ``False``, return
+            full 3x3 tensors with shape [3, 3, n_ensemble].
+        :return: Stress ensemble in eV/Angstrom^3.
+        """
+        _, stress_ensemble = self._run_forces_stress_uq(
+            atoms=atoms, compute_forces=False, compute_stress=True
+        )
+        if voigt:
+            assert stress_ensemble is not None  # for mypy
+            # [3, 3, n_ensemble] -> [6, n_ensemble]
+            n_ensemble = stress_ensemble.shape[2]
+            stress_ensemble = np.array(
+                [
+                    _full_3x3_to_voigt_6_stress(stress_ensemble[:, :, i])
+                    for i in range(n_ensemble)
+                ]
+            ).T
+        return stress_ensemble
+
+    def get_stress_uncertainty(
+        self, atoms: Optional[Atoms] = None, voigt: bool = True
+    ) -> np.ndarray:
+        """
+        Get the stress uncertainty for a given :py:class:`ase.Atoms` object.
+
+        Uncertainty is computed as the standard deviation of the stress ensemble
+        (conservative stresses derived from the energy ensemble).
+
+        :param atoms: ASE atoms object. If ``None``, the last calculated atoms will be
+            used.
+        :param voigt: If ``True`` (default), return uncertainty in Voigt notation with
+            shape [6] (xx, yy, zz, yz, xz, xy). If ``False``, return full 3x3 tensor
+            with shape [3, 3].
+        :return: Stress uncertainty in eV/Angstrom^3.
+        """
+        stress_ensemble = self.get_stress_ensemble(atoms=atoms, voigt=voigt)
+        return np.std(stress_ensemble, axis=-1)
 
 
 ENERGY_LOWER_BOUND = -159.6456  # Lower bound of the energy grid for DOS
