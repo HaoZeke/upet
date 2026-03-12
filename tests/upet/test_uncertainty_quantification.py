@@ -146,6 +146,34 @@ def test_forces_stress_independent():
     assert stress_ensemble.shape[0] == 6
 
 
+def test_forces_method_defaults():
+    """Test that the default method depends on the non_conservative flag."""
+    atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
+
+    # Conservative calculator defaults to method="conservative"
+    calc_cons = UPETCalculator(model="pet-mad-s", version="1.5.0")
+    forces_ensemble = calc_cons.get_forces_ensemble(atoms)
+    assert forces_ensemble.ndim == 3
+    assert forces_ensemble.shape[:2] == (len(atoms), 3)
+
+    # method="conservative" works explicitly
+    forces_ensemble_2 = calc_cons.get_forces_ensemble(atoms, method="conservative")
+    assert np.allclose(forces_ensemble, forces_ensemble_2, atol=1e-6)
+
+    # Non-conservative calculator: method="conservative" should raise
+    calc_nc = UPETCalculator(model="pet-mad-s", version="1.5.0", non_conservative=True)
+    with pytest.raises(ValueError, match="method='conservative' is not available"):
+        calc_nc.get_forces_ensemble(atoms, method="conservative")
+
+    # method="direct" requires non_conservative_forces_ensemble in model
+    with pytest.raises(NotImplementedError, match="non_conservative_forces_ensemble"):
+        calc_cons.get_forces_ensemble(atoms, method="direct")
+
+    # Invalid method
+    with pytest.raises(ValueError, match="Unknown method"):
+        calc_cons.get_forces_ensemble(atoms, method="invalid")
+
+
 def test_error_model_not_evaluated():
     atoms = bulk("Si", cubic=True, a=5.43, crystalstructure="diamond")
     calc = UPETCalculator(
