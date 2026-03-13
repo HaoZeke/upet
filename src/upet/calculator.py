@@ -431,6 +431,11 @@ class UPETCalculator(ase.calculators.calculator.Calculator):
             forces_ensemble = forces_ensemble.transpose(
                 1, 2, 0
             )  # [n_atoms, 3, n_ensemble]
+            # remove the mean over atoms for each ensemble member to impose
+            # translational invariance
+            forces_ensemble = forces_ensemble - np.mean(
+                forces_ensemble, axis=0, keepdims=True
+            )
             idx += 1
 
         if compute_stress:
